@@ -809,6 +809,86 @@ function control(p) {
   }
 }
 function rtc() { return { iceServers: cfg.ICE_SERVERS || [{ urls: 'stun:stun.l.google.com:19302' }], iceCandidatePoolSize: 10 }; }
+/* ---- Ajustes de mídia (baseados no group-sharescreen) ---- */
+// H264 primeiro: o codec mais barato nas duas pontas (encode e decode, com ou sem GPU);
+// VP8/VP9/AV1 ficam de reserva para quem não tem H264.
+const CODEC_ORDER = ['video/H264', 'video/VP8', 'video/VP9', 'video/AV1'];
+function preferCodecs(pc) {
+  const caps = window.RTCRtpSender?.getCapabilities?.('video')?.codecs;
+  if (!caps) return;
+  const rank = c => { const i = CODEC_ORDER.indexOf(c.mimeType); return i === -1 ? 99 : i; };
+  const sorted = [...caps].sort((a, b) => rank(a) - rank(b));
+  for (const t of pc.getTransceivers()) {
+    if (t.receiver.track?.kind !== 'video' || t.stopped) continue;
+    try { t.setCodecPreferences(sorted); } catch { /* navegador antigo */ }
+  }
+}
+// Teto de bitrate = 2x a média do tier: o encoder gasta quase nada em tela parada,
+// e a folga evita borrão/travada em scroll e troca de cena.
+function videoCeilingKbps() {
+  const h = $('#quality')?.value === '720' ? 720 : 1080;
+  const fps = Number($('#fps')?.value) || 60;
+  const base = h === 1080 ? (fps > 30 ? 5000 : 3000) : (fps > 30 ? 2500 : 1500);
+  return base * 2;
+}
+// setParameters reconfigura o encoder; só chamado quando o valor muda.
+async function tuneSenders(pc) {
+  const fps = Number($('#fps')?.value) || 60;
+  for (const s of pc.getSenders()) {
+    const kind = s.track?.kind;
+    if (!kind) continue;
+    const key = kind + ':' + videoCeilingKbps() + ':' + fps;
+    if (s._tuned === key) continue;
+    try {
+      const p = s.getParameters();
+      if (!p.encodings?.length) continue; // ainda sem negociação; chamado de novo depois
+      const e = p.encodings[0];
+      e.priority = 'high'; e.networkPriority = 'high';
+      if (kind === 'video') {
+        e.maxBitrate = videoCeilingKbps() * 1000;
+        e.maxFramerate = fps;
+        p.degradationPreference = 'maintain-framerate';
+      } else {
+        e.maxBitrate = 128000;
+      }
+      await s.setParameters(p);
+      s._tuned = key;
+    } catch (err) { console.warn('[Rise] setParameters', kind, err); }
+  }
+}
+// Opus em estéreo a 128 kbps: sem isso o WebRTC manda o áudio da tela em mono e ~32 kbps.
+// Só o SDP enviado muda; o lado remoto configura o encoder dele a partir disso.
+function withStereoOpus(sdp) {
+  const lines = sdp.split('\r\n');
+  const pts = lines.map(l => /^a=rtpmap:(\d+) opus\/48000/i.exec(l)?.[1]).filter(Boolean);
+  const extra = ['stereo=1', 'sprop-stereo=1', 'maxaveragebitrate=128000'];
+  for (const pt of pts) {
+    const i = lines.findIndex(l => l.startsWith(`a=fmtp:${pt} `));
+    if (i === -1) {
+      const r = lines.findIndex(l => l.startsWith(`a=rtpmap:${pt} `));
+      lines.splice(r + 1, 0, `a=fmtp:${pt} ${extra.join(';')}`);
+      continue;
+    }
+    const keep = lines[i].slice(`a=fmtp:${pt} `.length).split(';').map(x => x.trim())
+      .filter(x => x && !/^(sprop-stereo|stereo|maxaveragebitrate)=/i.test(x));
+    lines[i] = `a=fmtp:${pt} ${[...keep, ...extra].join(';')}`;
+  }
+  return lines.join('\r\n');
+}
+function outSdp(d) { return { type: d.type, sdp: withStereoOpus(d.sdp) }; }
+// Reinicia o ICE no mesmo peer em vez de recriar tudo: mantém encoder e DTLS,
+// só renegocia o caminho (troca de Wi-Fi, NAT que mudou). Só um lado (menor uid)
+// inicia, para não haver duas offers cruzadas.
+function tryIceRestart(uid, pc) {
+  if (pc._iceTried || S.uid > uid || pc.signalingState !== 'stable') return false;
+  pc._iceTried = true;
+  try { pc.restartIce?.(); } catch { return false; }
+  pc.createOffer({ iceRestart: true })
+    .then(o => pc.setLocalDescription(o))
+    .then(() => send(uid, 'offer', { sdp: outSdp(pc.localDescription) }))
+    .catch(e => console.warn('[Rise] ICE restart', uid, e));
+  return true;
+}
 function queueIce(uid, candidate) { if (!S.pendingIce.has(uid)) S.pendingIce.set(uid, []); S.pendingIce.get(uid).push(candidate); }
 async function flushIce(uid, pc) { const list = S.pendingIce.get(uid) || []; for (const c of list) { try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) { console.warn('ICE pendente', e); } } S.pendingIce.delete(uid); }
 
@@ -828,9 +908,10 @@ async function ensureLocalTracks(pc) {
 async function renegotiatePeer(uid, pc) {
   if (!pc || pc.connectionState === 'closed' || pc.signalingState !== 'stable') return false;
   try {
+    preferCodecs(pc);
     const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
     await pc.setLocalDescription(offer);
-    send(uid, 'offer', { sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } });
+    send(uid, 'offer', { sdp: outSdp(pc.localDescription) });
     return true;
   } catch (e) {
     console.warn('renegotiatePeer', uid, e);
@@ -855,6 +936,10 @@ async function peer(uid, offerer = false) {
       }
     };
     pc.ontrack = e => {
+      // 100 ms de buffer absorve jitter da rede sem travar frames (só vídeo: no áudio vira atraso).
+      if (e.track.kind === 'video') {
+        try { if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 100; else e.receiver.playoutDelayHint = 0.1; } catch { }
+      }
       let st = S.remoteStreams.get(uid);
       const incomingStream = e.streams?.[0];
       if (!st) {
@@ -895,20 +980,25 @@ async function peer(uid, offerer = false) {
     };
     pc.onconnectionstatechange = () => {
       const state = pc.connectionState;
-      if (state === 'connected') conn(true, 'Conectado');
+      if (state === 'connected') { conn(true, 'Conectado'); pc._iceTried = false; tuneSenders(pc); }
+      // Primeiro tenta ICE restart; se em 8 s não voltar, recria o peer como antes.
+      const rebuild = () => {
+        if (S.peers.get(uid) !== pc || pc.connectionState === 'connected') return;
+        closePeer(uid);
+        send(uid, 'stream-request', {});
+      };
+      const recover = () => {
+        if (S.peers.get(uid) !== pc) return;
+        tryIceRestart(uid, pc);
+        setTimeout(rebuild, 8000);
+      };
       if (state === 'failed') {
         console.warn('WebRTC falhou com', uid, pc.iceConnectionState);
-        closePeer(uid);
-        setTimeout(() => send(uid, 'stream-request', {}), 900);
+        recover();
       }
       if (state === 'disconnected') {
         console.warn('WebRTC disconnected', uid);
-        setTimeout(() => {
-          if (pc.connectionState === 'disconnected') {
-            closePeer(uid);
-            send(uid, 'stream-request', {});
-          }
-        }, 2800);
+        setTimeout(() => { if (pc.connectionState === 'disconnected') recover(); }, 2800);
       }
     };
     pc.oniceconnectionstatechange = () => { /* debug */ };
@@ -919,9 +1009,10 @@ async function peer(uid, offerer = false) {
   }
   if (offerer && pc.signalingState === 'stable') {
     try {
-      const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+      preferCodecs(pc);
+    const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
       await pc.setLocalDescription(offer);
-      send(uid, 'offer', { sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } });
+      send(uid, 'offer', { sdp: outSdp(pc.localDescription) });
     } catch (e) {
       console.warn('createOffer falhou', uid, e, 'state', pc.signalingState);
     }
@@ -984,15 +1075,18 @@ async function signal(p) {
       }
       await pc.setRemoteDescription(new RTCSessionDescription(p.data.sdp));
       await flushIce(p.from, pc);
+      preferCodecs(pc);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      send(p.from, 'answer', { sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } });
+      send(p.from, 'answer', { sdp: outSdp(pc.localDescription) });
+      tuneSenders(pc);
     } else if (p.type === 'answer') {
       const pc = S.peers.get(p.from);
       if (!pc) return;
       if (pc.signalingState === 'have-local-offer') {
         await pc.setRemoteDescription(new RTCSessionDescription(p.data.sdp));
         await flushIce(p.from, pc);
+        tuneSenders(pc);
       } else {
         console.warn('[Rise] answer ignorado, state não é have-local-offer', pc.signalingState);
       }
@@ -1072,6 +1166,7 @@ function displayMediaOpts(profile) {
     echoCancellation: false,
     noiseSuppression: false,
     autoGainControl: false,
+    channelCount: 2,
     suppressLocalAudioPlayback: false
   };
   if (profile === 'monitor') {
@@ -1223,7 +1318,9 @@ async function startShare() {
       captureMode = choice === 'monitor' ? 'monitor' : 'auto';
     }
     const vt = stream.getVideoTracks()[0]; if (!vt) throw new Error('Nenhuma tela foi selecionada');
-    vt.contentHint = 'detail';
+    // 'motion' mantém o FPS (H264 em modo câmera); 'detail' derruba frames em scroll.
+    vt.contentHint = 'motion';
+    const at = stream.getAudioTracks()[0]; if (at) at.contentHint = 'music';
     vt.onended = () => stopShare();
     S.stream = stream;
     S.shareHasAudio = hasCapturableAudio(stream);
