@@ -28,6 +28,7 @@ const S = {
   role: 'spectator',
   pingMap: new Map(),
   pendingIce: new Map(),
+  sendPCs: new Map(),
   joined: false,
   joinedAt: null,
   _leaving: false,
@@ -722,7 +723,7 @@ async function joinRealtime() {
       if (prev) clearTimeout(prev);
       S._leaveTimers.set(p.userId, setTimeout(() => {
         S._leaveTimers.delete(p.userId);
-        if (!flat().some(x => x.userId === p.userId)) closePeer(p.userId);
+        if (!flat().some(x => x.userId === p.userId)) { closePeer(p.userId); closeSendPC(p.userId); }
       }, 4000));
     }
     schedulePeople();
@@ -876,172 +877,116 @@ function withStereoOpus(sdp) {
   return lines.join('\r\n');
 }
 function outSdp(d) { return { type: d.type, sdp: withStereoOpus(d.sdp) }; }
-// Reinicia o ICE no mesmo peer em vez de recriar tudo: mantém encoder e DTLS,
-// só renegocia o caminho (troca de Wi-Fi, NAT que mudou). Só um lado (menor uid)
-// inicia, para não haver duas offers cruzadas.
+/* ---- Conexões no modelo do group-sharescreen ----
+   Cada streamer abre UMA conexão só de envio para cada espectador e é sempre ele
+   quem faz a offer; o espectador só responde. Sem offers cruzadas (glare) nunca
+   acontece de os dois lados virarem "answerer" e o DTLS não fechar (tela preta).
+   S.sendPCs: espectador -> pc de envio (eu transmito)
+   S.peers:   streamer   -> pc de recepção (eu assisto)
+   ICE leva `dir` para cair na conexão certa quando os dois transmitem. */
+// Reinicia o ICE na mesma conexão (troca de Wi-Fi, NAT que mudou): mantém encoder e DTLS.
 function tryIceRestart(uid, pc) {
-  if (pc._iceTried || S.uid > uid || pc.signalingState !== 'stable') return false;
+  if (pc._iceTried || pc.signalingState !== 'stable') return false;
   pc._iceTried = true;
   try { pc.restartIce?.(); } catch { return false; }
   pc.createOffer({ iceRestart: true })
     .then(o => pc.setLocalDescription(o))
-    .then(() => send(uid, 'offer', { sdp: outSdp(pc.localDescription) }))
+    .then(() => send(uid, 'offer', { sdp: outSdp(pc.localDescription), iceRestart: true }))
     .catch(e => console.warn('[Rise] ICE restart', uid, e));
   return true;
 }
-function queueIce(uid, candidate) { if (!S.pendingIce.has(uid)) S.pendingIce.set(uid, []); S.pendingIce.get(uid).push(candidate); }
-async function flushIce(uid, pc) { const list = S.pendingIce.get(uid) || []; for (const c of list) { try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) { console.warn('ICE pendente', e); } } S.pendingIce.delete(uid); }
+function queueIce(key, candidate) { if (!S.pendingIce.has(key)) S.pendingIce.set(key, []); S.pendingIce.get(key).push(candidate); }
+async function flushIce(key, pc) { const list = S.pendingIce.get(key) || []; S.pendingIce.delete(key); for (const c of list) { try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) { console.warn('ICE pendente', e); } } }
 
-function hasTrack(pc, track) {
-  return pc.getSenders().some(s => s.track && s.track.id === track.id);
+function closeSendPC(uid) {
+  const pc = S.sendPCs.get(uid);
+  S.pendingIce.delete('send:' + uid);
+  if (!pc) return;
+  S.sendPCs.delete(uid);
+  try { pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.close(); } catch { }
 }
-async function ensureLocalTracks(pc) {
-  if (!S.stream) return false;
-  let added = false;
-  for (const track of S.stream.getTracks()) {
-    if (!hasTrack(pc, track)) {
-      try { pc.addTrack(track, S.stream); added = true; console.log('[Rise] track adicionada ao peer', track.kind); } catch (e) { console.warn('ensureLocalTracks addTrack falhou', e); }
-    }
-  }
-  return added;
-}
-async function renegotiatePeer(uid, pc) {
-  if (!pc || pc.connectionState === 'closed' || pc.signalingState !== 'stable') return false;
+// Streamer -> espectador. Pedidos repetidos enquanto a conexão nova ainda sobe são ignorados.
+async function offerTo(uid) {
+  if (!S.stream || !uid || uid === S.uid) return;
+  const old = S.sendPCs.get(uid);
+  if (old && old.connectionState !== 'failed' && Date.now() - old._born < 6000) return;
+  closeSendPC(uid);
+  const pc = new RTCPeerConnection(rtc());
+  pc._born = Date.now();
+  S.sendPCs.set(uid, pc);
+  for (const t of S.stream.getTracks()) pc.addTransceiver(t, { direction: 'sendonly', streams: [S.stream] });
+  preferCodecs(pc);
+  pc.onicecandidate = e => { if (e.candidate) send(uid, 'ice', { candidate: e.candidate.toJSON(), dir: 's2v' }); };
+  const rebuild = () => { if (S.sendPCs.get(uid) !== pc || pc.connectionState === 'connected') return; pc._born = 0; offerTo(uid); };
+  const recover = () => {
+    if (S.sendPCs.get(uid) !== pc) return;
+    if (tryIceRestart(uid, pc)) setTimeout(rebuild, 8000); else rebuild();
+  };
+  pc.onconnectionstatechange = () => {
+    if (S.sendPCs.get(uid) !== pc) return;
+    const st = pc.connectionState;
+    if (st === 'connected') { pc._iceTried = false; tuneSenders(pc); }
+    if (st === 'failed') { console.warn('[Rise] envio falhou para', uid); recover(); }
+    if (st === 'disconnected') setTimeout(() => { if (pc.connectionState === 'disconnected') recover(); }, 3000);
+  };
+  // Nunca conectou (ex.: NAT sem TURN): tenta de novo do zero.
+  setTimeout(() => { if (S.sendPCs.get(uid) === pc && pc.connectionState !== 'connected' && !pc._iceTried) rebuild(); }, 15000);
   try {
-    preferCodecs(pc);
-    const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
-    await pc.setLocalDescription(offer);
+    await pc.setLocalDescription(await pc.createOffer());
+    if (S.sendPCs.get(uid) !== pc) return;
     send(uid, 'offer', { sdp: outSdp(pc.localDescription) });
-    return true;
-  } catch (e) {
-    console.warn('renegotiatePeer', uid, e);
-    return false;
-  }
+  } catch (e) { console.warn('[Rise] offer falhou', uid, e); closeSendPC(uid); }
 }
-
-async function peer(uid, offerer = false) {
-  let pc = S.peers.get(uid);
-  if (pc && pc.connectionState === 'closed') { S.peers.delete(uid); pc = null; }
-  if (!pc) {
-    pc = new RTCPeerConnection(rtc()); S.peers.set(uid, pc);
-    if (S.stream) {
-      for (const tr of S.stream.getTracks()) {
-        try { pc.addTrack(tr, S.stream); } catch (e) { console.warn('addTrack init', e); }
-      }
+// Espectador: conexão só de recepção para um streamer.
+function recvPC(uid) {
+  const queued = S.pendingIce.get('recv:' + uid); // candidatos que chegaram antes da offer
+  closePeer(uid);
+  if (queued) S.pendingIce.set('recv:' + uid, queued);
+  const pc = new RTCPeerConnection(rtc());
+  pc._born = Date.now();
+  S.peers.set(uid, pc);
+  pc.onicecandidate = e => { if (e.candidate) send(uid, 'ice', { candidate: e.candidate.toJSON(), dir: 'v2s' }); };
+  pc.ontrack = e => {
+    // 100 ms de buffer absorve jitter da rede sem travar frames (só vídeo: no áudio vira atraso).
+    if (e.track.kind === 'video') {
+      try { if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 100; else e.receiver.playoutDelayHint = 0.1; } catch { }
     }
-    pc.onicecandidate = e => {
-      if (e.candidate) {
-        const c = e.candidate.toJSON ? e.candidate.toJSON() : e.candidate;
-        send(uid, 'ice', { candidate: c });
-      }
-    };
-    pc.ontrack = e => {
-      // 100 ms de buffer absorve jitter da rede sem travar frames (só vídeo: no áudio vira atraso).
-      if (e.track.kind === 'video') {
-        try { if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 100; else e.receiver.playoutDelayHint = 0.1; } catch { }
-      }
-      let st = S.remoteStreams.get(uid);
-      const incomingStream = e.streams?.[0];
-      if (!st) {
-        if (incomingStream) {
-          st = new MediaStream(incomingStream.getTracks().slice());
-        } else {
-          st = new MediaStream([e.track]);
-        }
-        S.remoteStreams.set(uid, st);
-      } else {
-        const exists = st.getTracks().some(t => t.id === e.track.id);
-        if (!exists) {
-          try { st.addTrack(e.track); } catch { }
-        }
-        if (incomingStream) {
-          for (const t of incomingStream.getTracks()) {
-            if (!st.getTracks().some(x => x.id === t.id)) {
-              try { st.addTrack(t); } catch { }
-            }
-          }
-        }
-      }
-      e.track.onunmute = () => console.log('[Rise] track unmuted', uid, e.track.kind);
-      e.track.onended = () => console.log('[Rise] track ended', uid, e.track.kind);
-      S.remoteStreams.set(uid, st);
-      renderPeople();
-      const sel = $('#activeStream');
-      if (!sel.value || sel.value === uid || sel.value === '') {
-        sel.value = uid;
-        showStream(uid);
-      } else {
-        const streamers = flat().filter(p => p.sharing);
-        if (streamers.length && !sel.value) {
-          sel.value = streamers[0].userId;
-          showStream(streamers[0].userId);
-        }
-      }
-    };
-    pc.onconnectionstatechange = () => {
-      const state = pc.connectionState;
-      if (state === 'connected') { conn(true, 'Conectado'); pc._iceTried = false; tuneSenders(pc); }
-      // Primeiro tenta ICE restart; se em 8 s não voltar, recria o peer como antes.
-      const rebuild = () => {
+    let st = S.remoteStreams.get(uid);
+    if (!st) { st = new MediaStream(); S.remoteStreams.set(uid, st); }
+    for (const t of [e.track, ...(e.streams?.[0]?.getTracks() || [])]) {
+      if (!st.getTracks().some(x => x.id === t.id)) { try { st.addTrack(t); } catch { } }
+    }
+    renderPeople();
+    const sel = $('#activeStream');
+    if (!sel.value || sel.value === uid) {
+      sel.value = uid;
+      showStream(uid);
+    }
+  };
+  // O streamer cuida do ICE restart; se nada voltar em 12 s, pede uma conexão nova.
+  pc.onconnectionstatechange = () => {
+    if (S.peers.get(uid) !== pc) return;
+    const st = pc.connectionState;
+    if (st === 'connected') conn(true, 'Conectado');
+    if (st === 'failed' || st === 'disconnected') {
+      setTimeout(() => {
         if (S.peers.get(uid) !== pc || pc.connectionState === 'connected') return;
         closePeer(uid);
         send(uid, 'stream-request', {});
-      };
-      const recover = () => {
-        if (S.peers.get(uid) !== pc) return;
-        tryIceRestart(uid, pc);
-        setTimeout(rebuild, 8000);
-      };
-      if (state === 'failed') {
-        console.warn('WebRTC falhou com', uid, pc.iceConnectionState);
-        recover();
-      }
-      if (state === 'disconnected') {
-        console.warn('WebRTC disconnected', uid);
-        setTimeout(() => { if (pc.connectionState === 'disconnected') recover(); }, 2800);
-      }
-    };
-    pc.oniceconnectionstatechange = () => { /* debug */ };
-  } else {
-    if (S.stream) {
-      await ensureLocalTracks(pc);
+      }, 12000);
     }
-  }
-  if (offerer && pc.signalingState === 'stable') {
-    try {
-      preferCodecs(pc);
-    const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
-      await pc.setLocalDescription(offer);
-      send(uid, 'offer', { sdp: outSdp(pc.localDescription) });
-    } catch (e) {
-      console.warn('createOffer falhou', uid, e, 'state', pc.signalingState);
-    }
-  } else if (offerer && pc.signalingState !== 'stable') {
-    console.log('[Rise] offer adiado, signalingState', pc.signalingState, uid);
-  }
+  };
   return pc;
 }
 async function signal(p) {
   if (!p || (p.to && p.to !== S.uid) || p.from === S.uid) return;
   try {
     if (p.type === 'stream-request') {
-      if (S.stream) {
-        const now = Date.now();
-        const last = S._reqThrottle.get(p.from) || 0;
-        if (now - last < 800) return;
-        S._reqThrottle.set(p.from, now);
-        send(p.from, 'stream-available', { name: S.name });
-      }
+      if (S.stream) await offerTo(p.from);
     } else if (p.type === 'stream-available') {
-      const old = S.peers.get(p.from);
-      if (old && S.remoteStreams.has(p.from) && ['connected', 'connecting'].includes(old.connectionState)) {
-        return;
-      }
-      if (old && old.signalingState !== 'stable') {
-        console.log('[Rise] stream-available ignorado, sinalização em progresso', p.from, old.signalingState);
-        return;
-      }
-      await peer(p.from, true);
+      const pc = S.peers.get(p.from);
+      if (pc && (pc.connectionState === 'connected' || Date.now() - pc._born < 10000)) return;
+      send(p.from, 'stream-request', {});
     } else if (p.type === 'stream-stopped') {
       const sel = $('#activeStream');
       const wasSelected = sel.value === p.from;
@@ -1068,36 +1013,29 @@ async function signal(p) {
         }
       }
     } else if (p.type === 'offer') {
-      const pc = await peer(p.from, false);
-      await ensureLocalTracks(pc);
-      if (pc.signalingState === 'have-local-offer') {
-        try { await pc.setLocalDescription({ type: 'rollback' }); } catch (e) { console.warn('rollback offer', e); }
-      }
-      await pc.setRemoteDescription(new RTCSessionDescription(p.data.sdp));
-      await flushIce(p.from, pc);
+      let pc = S.peers.get(p.from);
+      if (!(p.data.iceRestart && pc && pc.connectionState !== 'closed')) pc = recvPC(p.from);
+      await pc.setRemoteDescription(p.data.sdp);
+      await flushIce('recv:' + p.from, pc);
       preferCodecs(pc);
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      await pc.setLocalDescription(await pc.createAnswer());
       send(p.from, 'answer', { sdp: outSdp(pc.localDescription) });
-      tuneSenders(pc);
     } else if (p.type === 'answer') {
-      const pc = S.peers.get(p.from);
-      if (!pc) return;
-      if (pc.signalingState === 'have-local-offer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(p.data.sdp));
-        await flushIce(p.from, pc);
-        tuneSenders(pc);
-      } else {
-        console.warn('[Rise] answer ignorado, state não é have-local-offer', pc.signalingState);
-      }
+      const pc = S.sendPCs.get(p.from);
+      if (!pc || pc.signalingState !== 'have-local-offer') return;
+      await pc.setRemoteDescription(p.data.sdp);
+      await flushIce('send:' + p.from, pc);
+      tuneSenders(pc);
     } else if (p.type === 'ice') {
-      const pc = await peer(p.from, false);
       const c = p.data?.candidate;
       if (!c) return;
-      if (pc.remoteDescription && pc.remoteDescription.type) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) { console.warn('addIceCandidate falhou, enfileirando', e); queueIce(p.from, c); }
+      // candidato do espectador vai para minha conexão de envio, e vice-versa
+      const side = p.data.dir === 'v2s' ? 'send' : 'recv';
+      const pc = (side === 'send' ? S.sendPCs : S.peers).get(p.from);
+      if (pc && pc.remoteDescription?.type) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) { console.warn('addIceCandidate', e); }
       } else {
-        queueIce(p.from, c);
+        queueIce(side + ':' + p.from, c);
       }
     }
   } catch (e) { console.warn('WebRTC', p.type, p.from, e); toast('Falha na conexão da transmissão. Tentando novamente...'); }
@@ -1108,7 +1046,7 @@ function closePeer(uid) {
     try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.close(); } catch { }
     S.peers.delete(uid);
   }
-  S.pendingIce.delete(uid);
+  S.pendingIce.delete('recv:' + uid);
   if (S.remoteStreams.has(uid)) {
     const st = S.remoteStreams.get(uid);
     try { st.getTracks().forEach(t => { try { t.stop(); } catch { } }); } catch { }
@@ -1329,10 +1267,7 @@ async function startShare() {
     const grid0 = $('#tileGrid');
     if (grid0) { grid0.dataset.sig = ''; }
     renderTileGrid();
-    for (const [uid, pc] of S.peers) {
-      const added = await ensureLocalTracks(pc);
-      if (added && pc.signalingState === 'stable') await renegotiatePeer(uid, pc);
-    }
+    for (const p of flat()) if (p.userId !== S.uid) offerTo(p.userId);
     await track();
     await log('TRANSMISSAO_INICIADA', `${q} · ${fps} FPS`);
     showLocal();
@@ -1462,25 +1397,8 @@ async function stopShare(silent = false) {
   S.stream = null;
   S.shareHasAudio = false;
   send(null, 'stream-stopped', {});
-  for (const [uid, pc] of [...S.peers.entries()]) {
-    try {
-      const senders = pc.getSenders().filter(s => s.track && oldStream.getTracks().some(t => t.id === s.track.id));
-      for (const snd of senders) {
-        try { pc.removeTrack(snd); } catch (e) { console.warn('removeTrack', e); }
-      }
-      const hasRemote = S.remoteStreams.has(uid);
-      const isSharing = flat().some(p => p.userId === uid && p.sharing);
-      if (senders.length && !hasRemote && !isSharing && pc.getSenders().filter(s => s.track).length === 0) {
-        try { pc.close(); } catch { }
-        S.peers.delete(uid);
-        S.pendingIce.delete(uid);
-      } else if (senders.length && pc.signalingState === 'stable') {
-        await renegotiatePeer(uid, pc);
-      }
-    } catch (e) { console.warn('stopShare peer', uid, e); }
-  }
+  for (const uid of [...S.sendPCs.keys()]) closeSendPC(uid);
   try { oldStream.getTracks().forEach(t => { try { t.stop(); } catch { } }); } catch { }
-  S.pendingIce.clear();
   await track();
   await log('TRANSMISSAO_ENCERRADA');
   const v = $('#video');
@@ -1535,6 +1453,8 @@ function leave(logIt = true) {
     try { send(null, 'stream-stopped', {}); } catch { }
   }
   for (const [, pc] of S.peers) { try { pc.close(); } catch { } }
+  for (const [, pc] of S.sendPCs) { try { pc.close(); } catch { } }
+  S.sendPCs.clear();
   S.peers.clear(); S.remoteStreams.clear(); S.pendingIce.clear();
   if (S.channel) {
     const old = S.channel;
